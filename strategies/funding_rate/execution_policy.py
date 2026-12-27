@@ -37,6 +37,7 @@ class FundingCommandKind(str, Enum):
     CANCEL_MAKER = "CANCEL_MAKER"
     RECONCILE = "RECONCILE"
     MARK_OPEN = "MARK_OPEN"
+    MARK_CLOSED = "MARK_CLOSED"
     PAUSE = "PAUSE"
     RECOVER = "RECOVER"
 
@@ -170,17 +171,10 @@ class PerpetualMakerSpotTakerPolicy:
             )
 
         if context.event_kind is OrderEventKind.REQUEST_TIMED_OUT:
-            return (
-                self._command(
-                    FundingCommandKind.RECONCILE,
-                    context,
-                    "order request timed out",
-                ),
-                self._command(
-                    FundingCommandKind.PAUSE,
-                    context,
-                    "wait for reconciliation before another decision",
-                ),
+            return self._stop_and_inspect(
+                context,
+                recovery_kind=FundingCommandKind.PAUSE,
+                reason="order request timed out; stop entry and reconcile",
             )
 
         if (
@@ -246,6 +240,14 @@ class PerpetualMakerSpotTakerPolicy:
             return tuple(commands)
 
         if context.maker_terminal and context.hedge.within_tolerance:
+            if context.hedge.target_spot_quantity == ZERO:
+                return (
+                    self._command(
+                        FundingCommandKind.MARK_CLOSED,
+                        context,
+                        "maker terminated without any fills",
+                    ),
+                )
             commands.append(
                 self._command(
                     FundingCommandKind.MARK_OPEN,

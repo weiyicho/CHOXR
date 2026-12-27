@@ -194,6 +194,7 @@ def test_request_timeout_reconciles_and_pauses_without_resubmitting() -> None:
     commands = PerpetualMakerSpotTakerPolicy().decide(context)
 
     assert command_kinds(commands) == (
+        FundingCommandKind.CANCEL_MAKER,
         FundingCommandKind.RECONCILE,
         FundingCommandKind.PAUSE,
     )

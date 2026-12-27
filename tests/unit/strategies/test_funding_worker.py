@@ -768,20 +768,17 @@ def test_unknown_spot_submission_reconciles_same_id_before_resuming(
     funding = SqliteFundingRepository(database)
     orders = SqliteOrderRepository(database)
     events = SqliteOrderEventRepository(database)
-    orders.save(
-        maker_order(
-            state=OrderState.PARTIALLY_FILLED,
-            cumulative_quantity="0.1",
-        )
-    )
-    save_session(funding)
     gateway = SimulatedTradingGateway()
+    execution = OrderExecutionService(gateway, orders, event_repository=events)
+    maker = maker_order(state=OrderState.NEW, cumulative_quantity="0")
+    execution.submit(maker.intent)
+    execution.handle_event(gateway.fill("frp-maker-1", "0.1", "100"))
+    save_session(funding)
     gateway.queue_submit(
         SimulatedSubmitBehavior(
             SimulatedSubmitKind.TIMEOUT_BEFORE_ACCEPT,
         )
     )
-    execution = OrderExecutionService(gateway, orders, event_repository=events)
     order_executor = FundingOrderExecutor(
         market_data_gateway=FakeMarketDataGateway(),
         account_gateway=FakeAccountGateway(),
@@ -815,6 +812,7 @@ def test_unknown_spot_submission_reconciles_same_id_before_resuming(
         is FundingActionStatus.IN_PROGRESS
     )
     assert funding.get_session("funding-worker-1").status is FundingSessionStatus.PAUSED
+    assert gateway.orders["frp-maker-1"].state is OrderState.CANCELED
 
     # Simulate discovering that Binance did accept the exact same client ID.
     gateway.submit_order(orders.get("frh-unknown-spot").intent)
@@ -829,4 +827,4 @@ def test_unknown_spot_submission_reconciles_same_id_before_resuming(
         funding.get_session("funding-worker-1").status
         is FundingSessionStatus.HEDGING
     )
-    assert gateway.submit_calls == 2
+    assert gateway.submit_calls == 3
