@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -39,7 +40,7 @@ from strategies.funding_rate.order import (
 )
 
 
-NOW = datetime(2027, 1, 1, tzinfo=timezone.utc)
+NOW = datetime.now(timezone.utc)
 
 
 def candidate() -> FundingCandidate:
@@ -236,7 +237,9 @@ def test_perpetual_preview_is_post_only_sell_and_does_not_submit(
     assert prepared.intent.order_type is OrderType.LIMIT
     assert prepared.intent.post_only is True
     assert prepared.intent.price == Decimal("101")
-    assert prepared.intent.quantity == Decimal("0.416")
+    assert prepared.intent.quantity == Decimal("0.412")
+    spot = funding_executor.prepare_spot_taker(plan, quantity=prepared.intent.quantity)
+    assert spot.risk_decision.required_capital + prepared.required_margin <= plan.capital
     assert prepared.observed_leverage == 5
     assert prepared.risk_decision.approved is True
     assert gateway.submit_calls == 0
@@ -254,8 +257,84 @@ def test_perpetual_preview_reports_leverage_change_without_mutation(
     prepared = funding_executor.prepare_perpetual_maker(plan)
 
     assert prepared.observed_leverage == 3
-    assert prepared.required_margin == Decimal("8.4032")
+    assert prepared.required_margin == Decimal("8.3224")
     assert account.leverage_changes == []
+
+
+def test_maker_resizes_both_legs_within_budget_after_price_move(tmp_path: Path) -> None:
+    class HigherPrices(FakeMarketDataGateway):
+        def get_order_book(self, instrument, depth=None):
+            return OrderBookSnapshot(
+                instrument,
+                bids=(OrderBookLevel("109.9", "10"),),
+                asks=(OrderBookLevel("110", "10"),),
+            )
+
+    _, plan = saved_ready_plan(tmp_path)
+    gateway = SimulatedTradingGateway()
+    orders = FundingOrderExecutor(
+        market_data_gateway=HigherPrices(),
+        account_gateway=FakeAccountGateway(),
+        trading_gateway=gateway,
+        execution_service=OrderExecutionService(gateway, InMemoryOrderRepository()),
+    )
+    maker = orders.prepare_perpetual_maker(plan)
+    spot = orders.prepare_spot_taker(plan, quantity=maker.intent.quantity)
+
+    assert spot.market_order.intent.quantity == maker.intent.quantity == Decimal("0.375")
+    assert spot.risk_decision.required_capital == Decimal("0.375") * 110 * Decimal("1.01")
+    assert maker.required_margin == Decimal("0.375") * 110 / 5
+    assert spot.risk_decision.required_capital + maker.required_margin <= plan.capital
+    assert gateway.submit_calls == 0
+
+
+def test_budget_rechecked_before_changing_leverage_or_submitting(tmp_path: Path) -> None:
+    class MovingMarket(FakeMarketDataGateway):
+        ask = "100"
+
+        def get_order_book(self, instrument, depth=None):
+            book = super().get_order_book(instrument, depth)
+            if instrument.market == "MARGIN":
+                return replace(book, asks=(OrderBookLevel(self.ask, "10"),))
+            return book
+
+    _, plan = saved_ready_plan(tmp_path)
+    gateway = SimulatedTradingGateway()
+    market = MovingMarket()
+    account = FakeAccountGateway(leverage=13)
+    orders = FundingOrderExecutor(
+        market_data_gateway=market,
+        account_gateway=account,
+        trading_gateway=gateway,
+        execution_service=OrderExecutionService(gateway, InMemoryOrderRepository()),
+    )
+    maker = orders.prepare_perpetual_maker(plan)
+    market.ask = "110"
+    with pytest.raises(FundingOrderPlanError, match="combined entry"):
+        orders.submit_perpetual_maker(maker)
+    assert account.leverage_changes == []
+    assert gateway.submit_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("timing", "reason"),
+    [
+        ({"generated_at": NOW - timedelta(hours=2)}, "stale"),
+        ({"next_funding_at": NOW - timedelta(seconds=1)}, "funding"),
+    ],
+)
+def test_expired_plan_cannot_submit_after_preview(tmp_path, timing, reason):
+    _, plan = saved_ready_plan(tmp_path)
+    account = FakeAccountGateway(leverage=13)
+    orders, gateway = executor(account=account)
+    maker = orders.prepare_perpetual_maker(plan)
+    expired = replace(maker, plan=replace(plan, **timing))
+
+    with pytest.raises(FundingOrderPlanError, match=reason):
+        orders.submit_perpetual_maker(expired)
+
+    assert account.leverage_changes == []
+    assert gateway.submit_calls == 0
 
 
 def test_perpetual_submit_changes_and_verifies_leverage_before_order(

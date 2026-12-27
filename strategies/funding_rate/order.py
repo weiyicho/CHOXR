@@ -13,8 +13,9 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from math import lcm
 from pathlib import Path
-from typing import Mapping, Protocol, Sequence
+from typing import Callable, Mapping, Protocol, Sequence
 
 from app import ApplicationContainer, ApplicationRuntime, Settings
 from app.container import build_binance_container
@@ -250,16 +251,45 @@ class FundingOrderExecutor:
             order_book,
             rules,
         )
-        quantity = self._normalizer.normalize_quantity(
-            plan.perpetual_quantity,
-            rules,
-        )
+        spot_instrument = InstrumentId("binance", "MARGIN", plan.symbol)
+        spot_rules = self._market_data.get_symbol_rules(spot_instrument)
+        if (spot_rules.base_asset, spot_rules.quote_asset) != (rules.base_asset, QUOTE_ASSET):
+            raise FundingOrderPlanError("Spot and perpetual assets do not match")
+        self._normalizer.ensure_trading_enabled(spot_rules)
+        asks = self._market_data.get_order_book(spot_instrument, depth=20).asks
+        # Buy depth, not the scanner's last ticker, sets the paired limit.
+        # Reserve initial margin on every unit plus the Spot slippage buffer.
+        remaining = plan.capital
+        affordable = Decimal("0")
+        for level in asks:
+            unit_cost = level.price * SPOT_MARKET_CAPITAL_BUFFER + price / plan.leverage
+            take = min(level.quantity, remaining / unit_cost)
+            affordable += take
+            remaining -= take * unit_cost
+            if take < level.quantity or remaining <= 0:
+                break
+        maximum = min(plan.perpetual_quantity, affordable)
+        for cap in (rules.max_quantity, spot_rules.effective_market_max_quantity):
+            if cap is not None:
+                maximum = min(maximum, cap)
+        # Neither leg may silently round to a different base quantity.
+        perp_step = rules.quantity_increment
+        spot_step = spot_rules.effective_market_quantity_increment
+        scale = 10 ** max(0, -perp_step.as_tuple().exponent, -spot_step.as_tuple().exponent)
+        step = Decimal(lcm(int(perp_step * scale), int(spot_step * scale))) / scale
+        quantity = self._normalizer.floor_to_increment(maximum, step)
+        quantity = self._normalizer.normalize_quantity(quantity, rules)
+        self._normalizer.normalize_market_quantity(quantity, spot_rules)
+        spot_cost = _estimated_market_buy_notional(asks, quantity)
+        self._normalizer.validate_notional(spot_cost / quantity, quantity, spot_rules)
         order_notional = self._normalizer.validate_notional(
             price,
             quantity,
             rules,
         )
         required_margin = order_notional / Decimal(plan.leverage)
+        if spot_cost * SPOT_MARKET_CAPITAL_BUFFER + required_margin > plan.capital:
+            raise FundingOrderPlanError("combined entry exceeds the capital limit")
         intent = OrderIntent(
             execution_id=plan.execution_id,
             client_order_id=plan.perpetual_client_order_id,
@@ -475,9 +505,14 @@ class FundingOrderExecutor:
     def submit_perpetual_maker(
         self,
         prepared: PreparedPerpetualMaker,
+        *,
+        check_ready: Callable[[], None] | None = None,
     ) -> OrderRecord:
         if not prepared.risk_decision.approved:
             raise RuntimeError("cannot submit a risk-rejected perpetual order")
+        _require_current_plan(prepared.plan)
+        if check_ready is not None:
+            check_ready()
         instrument = prepared.intent.instrument
         existing_position = self._account.get_position_snapshot(instrument)
         if not existing_position.is_flat:
@@ -493,6 +528,15 @@ class FundingOrderExecutor:
             )
 
         current_leverage = self._account.get_um_symbol_leverage(instrument)
+        spot = self.prepare_spot_taker(prepared.plan, quantity=prepared.intent.quantity)
+        if (
+            spot.market_order.normalized_quantity != prepared.intent.quantity
+            or spot.order_notional * SPOT_MARKET_CAPITAL_BUFFER + prepared.required_margin
+            > prepared.plan.capital
+        ):
+            raise FundingOrderPlanError("combined entry exceeds budget or no longer matches")
+        if check_ready is not None:
+            check_ready()
         if current_leverage != prepared.plan.leverage:
             self._account.set_um_symbol_leverage(
                 instrument,
@@ -505,7 +549,10 @@ class FundingOrderExecutor:
                 f"{confirmed_leverage}x after requesting "
                 f"{prepared.plan.leverage}x; order was not submitted"
             )
-        return self._execution.submit(prepared.intent)
+        _require_current_plan(prepared.plan)
+        if check_ready is not None:
+            check_ready()
+        return self._execution.submit(prepared.intent, before_send=check_ready)
 
     def submit_spot_taker(
         self,
@@ -522,6 +569,14 @@ class FundingOrderExecutor:
         if not prepared.risk_decision.approved:
             raise RuntimeError("cannot submit a risk-rejected Spot hedge")
         return self._execution.submit(prepared.market_order.intent)
+
+
+def _require_current_plan(plan: ReadyFundingOrderPlan) -> None:
+    now = datetime.now(timezone.utc)
+    if not -60 <= (now - plan.generated_at).total_seconds() <= DEFAULT_PLAN_MAX_AGE_SECONDS:
+        raise FundingOrderPlanError("order plan is stale or in the future")
+    if now >= plan.next_funding_at:
+        raise FundingOrderPlanError("order plan has passed its next funding timestamp")
 
 
 def load_funding_order_plan(
