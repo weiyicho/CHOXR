@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -16,13 +15,7 @@ from adapters.persistence import (
 )
 from adapters.simulation import SimulatedTradingGateway
 from app.settings import Settings
-from engine.domain.account import AccountSnapshot, BalanceSnapshot
-from engine.domain.instrument import (
-    InstrumentId,
-    OrderBookLevel,
-    OrderBookSnapshot,
-    SymbolRules,
-)
+from engine.domain.instrument import InstrumentId
 from engine.domain.order import (
     OrderIntent,
     OrderRecord,
@@ -31,81 +24,17 @@ from engine.domain.order import (
     Side,
 )
 from engine.execution import OrderExecutionService
-from strategies.funding_rate.order import (
-    FundingOrderPlanError,
-    ReadyFundingOrderPlan,
-)
+from strategies.funding_rate.order import FundingOrderPlanError
 from strategies.funding_rate.session import (
     FundingSession,
     FundingSessionStatus,
 )
-
-
-NOW = datetime(2026, 7, 26, 8, 0, tzinfo=timezone.utc)
-
-
-class FakeMarketDataGateway:
-    def get_symbol_rules(self, instrument: InstrumentId) -> SymbolRules:
-        return SymbolRules(
-            instrument=instrument,
-            base_asset="BNB",
-            quote_asset="USDT",
-            price_increment="0.01",
-            quantity_increment="0.001",
-            min_quantity="0.001",
-            min_notional="5",
-            market_quantity_increment="0.001",
-            market_min_quantity="0.001",
-        )
-
-    def get_order_book(
-        self,
-        instrument: InstrumentId,
-        depth: int | None = None,
-    ) -> OrderBookSnapshot:
-        return OrderBookSnapshot(
-            instrument,
-            bids=(OrderBookLevel("99", "10"),),
-            asks=(OrderBookLevel("100", "10"),),
-        )
-
-
-class FakeAccountGateway:
-    def get_account_snapshot(self) -> AccountSnapshot:
-        return AccountSnapshot(
-            venue="binance",
-            balances=(
-                BalanceSnapshot("USDT", "100", "100"),
-                BalanceSnapshot("BNB", "1.5", "1.5"),
-            ),
-            available_margin="100",
-        )
-
-
-class FakeOrderEventStream:
-    def request_stop(self) -> None:
-        pass
-
-    async def events(self):
-        if False:
-            yield
-
-
-def ready_plan() -> ReadyFundingOrderPlan:
-    return ReadyFundingOrderPlan(
-        generated_at=NOW,
-        next_funding_at=NOW + timedelta(hours=8),
-        symbol="BNBUSDT",
-        capital=Decimal("50"),
-        leverage=5,
-        spot_reference_price=Decimal("100"),
-        spot_quantity=Decimal("0.4"),
-        spot_notional=Decimal("40"),
-        perpetual_reference_price=Decimal("100"),
-        perpetual_quantity=Decimal("0.4"),
-        perpetual_notional=Decimal("40"),
-        perpetual_margin=Decimal("8"),
-    )
+from tests.funding_support import (
+    FakeAccountGateway,
+    FakeMarketDataGateway,
+    FakeOrderEventStream,
+    ready_plan,
+)
 
 
 def test_strategy_application_creates_durable_session_for_existing_maker(
@@ -358,7 +287,7 @@ def test_select_active_session_requires_execution_id_for_ambiguity() -> None:
 
 
 def test_strategy_application_prints_live_startup_and_shutdown_decisions(
-    capsys,
+    tmp_path, capsys,
 ) -> None:
     plan = ready_plan()
     maker = OrderRecord(
@@ -389,6 +318,8 @@ def test_strategy_application_prints_live_startup_and_shutdown_decisions(
     )
 
     class FakeRuntime:
+        synchronized_sequence = 1
+
         def preflight(self):
             return SimpleNamespace(
                 account_mode=(
@@ -419,11 +350,18 @@ def test_strategy_application_prints_live_startup_and_shutdown_decisions(
         async def run(self):
             raise RuntimeError("intentional test stop")
 
+    database = tmp_path / "orders.sqlite3"
+    orders = SqliteOrderRepository(database)
+    sessions = SqliteFundingRepository(database)
+    sessions.save_session(session)
+    service = OrderExecutionService(SimulatedTradingGateway(), orders)
+    service.submit(maker.intent)
     application = funding_local.FundingRateStrategyApplication(
         container=SimpleNamespace(
-            order_repository=SimpleNamespace(
-                get=lambda client_order_id: maker
-            ),
+            order_repository=orders,
+            funding_repository=sessions,
+            execution_service=service,
+            account_gateway=FakeAccountGateway(),
             order_event_stream=FakeOrderEventStream(),
         ),
         runtime=FakeRuntime(),
@@ -456,6 +394,7 @@ def test_strategy_application_prints_live_startup_and_shutdown_decisions(
     assert "[FUNDING][WORKER] STARTED" in output
     assert "[FUNDING][APPLICATION] ERROR error_type=RuntimeError" in output
     assert "[FUNDING][APPLICATION] STOPPED" in output
+    assert orders.get(maker.intent.client_order_id).state is OrderState.CANCELED
 
 
 def test_new_entry_synchronizes_websocket_before_submitting_maker(
@@ -467,6 +406,7 @@ def test_new_entry_synchronizes_websocket_before_submitting_maker(
     funding = SqliteFundingRepository(database)
     plan = ready_plan()
     timeline: list[str] = []
+    execution = OrderExecutionService(SimulatedTradingGateway(), orders, event_repository=events)
     maker = OrderRecord(
         intent=OrderIntent(
             execution_id=plan.execution_id,
@@ -487,6 +427,8 @@ def test_new_entry_synchronizes_websocket_before_submitting_maker(
     )
 
     class FakeRuntime:
+        synchronized_sequence = 1
+
         def preflight(self):
             return SimpleNamespace(
                 account_mode=(
@@ -503,10 +445,14 @@ def test_new_entry_synchronizes_websocket_before_submitting_maker(
             timeline.append("websocket_synchronized")
 
     class FakeExecutor:
-        def submit_perpetual_maker(self, prepared):
+        def submit_perpetual_maker(self, prepared, *, check_ready=None):
+            if check_ready is not None:
+                check_ready()
             timeline.append("maker_submitted")
-            orders.save(maker)
-            return maker
+            planned = funding.get_session(plan.execution_id)
+            assert planned.status is FundingSessionStatus.PLANNED
+            assert planned.maker_client_order_id == maker.intent.client_order_id
+            return execution.submit(prepared.intent)
 
     class FakeWorker:
         def reconcile_fills(self, execution_id):
@@ -528,6 +474,7 @@ def test_new_entry_synchronizes_websocket_before_submitting_maker(
             account_gateway=FakeAccountGateway(),
             order_repository=orders,
             funding_repository=funding,
+            execution_service=execution,
             order_event_stream=FakeOrderEventStream(),
         ),
         runtime=FakeRuntime(),
@@ -550,6 +497,7 @@ def test_new_entry_synchronizes_websocket_before_submitting_maker(
     persisted = funding.get_session(plan.execution_id)
     assert persisted is not None
     assert persisted.maker_client_order_id == plan.perpetual_client_order_id
+    assert orders.get(plan.perpetual_client_order_id).state is OrderState.CANCELED
 
 
 def test_main_prints_safe_order_plan_error_reason(
@@ -589,10 +537,11 @@ def test_main_prints_safe_order_plan_error_reason(
         lambda report: "fake scan",
     )
 
+    database = tmp_path / "uninitialized" / "orders.sqlite3"
     exit_code = funding_local.main(
         (
             "--database-path",
-            str(tmp_path / "orders.sqlite3"),
+            str(database),
             "--plan-path",
             str(tmp_path / "order_plan.json"),
             "--confirm-symbol",
@@ -600,6 +549,7 @@ def test_main_prints_safe_order_plan_error_reason(
         )
     )
 
+    assert database.is_file()
     assert exit_code == 1
     output = capsys.readouterr().out
     assert (

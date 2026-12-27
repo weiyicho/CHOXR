@@ -8,7 +8,7 @@ from typing import AsyncIterator, Protocol
 
 from adapters.binance.config import BinanceAccountMode
 from adapters.binance.gateways.order_event_stream import StreamLifecycleKind
-from engine.domain.order import OrderState
+from engine.domain.order import OrderRecord, OrderState
 from engine.domain.order_event import OrderEvent, OrderEventKind
 from engine.execution import OrderEventConsumer, OrderEventHandler, OrderReconciler
 
@@ -51,8 +51,11 @@ class ApplicationRuntime:
         container: ApplicationContainer,
         *,
         committed_event_queue: asyncio.Queue[OrderEvent] | None = None,
+        execution_id: str | None = None,
     ) -> None:
         self._container = container
+        self._execution_id = execution_id
+        self._sequence = 0
         self._committed_event_queue = committed_event_queue
         self._reconciler = OrderReconciler(container.execution_service)
         self._consumer = OrderEventConsumer(
@@ -65,15 +68,31 @@ class ApplicationRuntime:
 
     @property
     def is_synchronized(self) -> bool:
-        return self._synchronized.is_set()
+        # The producer may have already disconnected while the lifecycle
+        # monitor is still awaiting the previous connection's REST reads.
+        signal = getattr(self._container.order_event_stream, "lifecycle_state", None)
+        return self._synchronized.is_set() and (
+            signal is None or (
+                signal.kind in {StreamLifecycleKind.CONNECTED, StreamLifecycleKind.RECONNECTED}
+                and signal.connection_sequence == self._sequence
+            )
+        )
+
+    @property
+    def synchronized_sequence(self) -> int:
+        if not self.is_synchronized:
+            raise RuntimeError("WebSocket synchronization lost before submission")
+        return self._sequence
 
     async def wait_until_synchronized(self) -> None:
         """Wait until the connected stream has passed REST reconciliation."""
 
         await self._synchronized.wait()
 
-    def reconcile_after_startup(self) -> None:
-        self._reconciler.reconcile_after_startup()
+    def reconcile_after_startup(self) -> tuple[OrderRecord, ...]:
+        if getattr(self, "_execution_id", None) is None:
+            return self._reconciler.reconcile_after_startup()
+        return self._reconciler.reconcile_after_startup(self._execution_id)
 
     def preflight(self) -> PreflightReport:
         """Run explicit read-only checks before stream or strategy startup."""
@@ -228,7 +247,7 @@ class ApplicationRuntime:
                     try:
                         reconciled = tuple(
                             await asyncio.to_thread(
-                                self._reconciler.reconcile_after_startup
+                                self.reconcile_after_startup
                             )
                             or ()
                         )
@@ -305,6 +324,7 @@ class ApplicationRuntime:
                             "COMMITTED_EVENTS_PUBLISHED",
                             count=len(reconciled),
                         )
+                self._sequence = connection_sequence
                 self._synchronized.set()
                 _operator_log(
                     "RUNTIME",

@@ -22,7 +22,7 @@ from app.container import ApplicationContainer, build_binance_container
 from app.runtime import ApplicationRuntime
 from app.settings import Settings
 from engine.domain.instrument import InstrumentId
-from engine.domain.order import OrderRecord, OrderState
+from engine.domain.order import OrderRecord, OrderState, Side
 from engine.domain.order_event import OrderEvent, OrderEventKind
 
 from .monitor import (
@@ -42,12 +42,15 @@ from .order import (
     validate_plan_settings,
 )
 from .session import (
+    FundingAction,
+    FundingActionStatus,
     FundingSession,
     FundingSessionStatus,
 )
 from .worker import (
     FundingActionDispatcher,
     FundingStrategyWorker,
+    run_blocking,
 )
 
 
@@ -81,6 +84,10 @@ class FundingRateStrategyApplication:
     session_baseline: FundingSessionBaseline | None = None
 
     async def run(self) -> None:
+        with self.container.order_repository.exclusive_strategy():
+            await self._run_owned()
+
+    async def _run_owned(self) -> None:
         execution_id = (
             self.session.execution_id
             if self.session is not None
@@ -133,6 +140,8 @@ class FundingRateStrategyApplication:
             name="funding-runtime-ready",
         )
         worker_task: asyncio.Task[None] | None = None
+        session = self.session
+        verified = False
         try:
             done, _ = await asyncio.wait(
                 {runtime_task, ready_task},
@@ -146,9 +155,11 @@ class FundingRateStrategyApplication:
                     "order runtime stopped before synchronization"
                 )
             await ready_task
+            sequence = self.runtime.synchronized_sequence
             _operator_log("RUNTIME", "SYNCHRONIZED")
 
-            session = await self._ensure_session_after_synchronization()
+            session = await self._ensure_session_after_synchronization(sequence)
+            verified = True
 
             # Resume persisted outbox work only after websocket-gap
             # reconciliation has established current exchange truth.
@@ -157,7 +168,7 @@ class FundingRateStrategyApplication:
                 "BEGIN",
                 execution_id=session.execution_id,
             )
-            reconciled_fills = await asyncio.to_thread(
+            reconciled_fills = await run_blocking(
                 self.worker.reconcile_fills,
                 session.execution_id,
             )
@@ -171,7 +182,7 @@ class FundingRateStrategyApplication:
                 "BEGIN",
                 execution_id=session.execution_id,
             )
-            recovery_outcomes = await asyncio.to_thread(
+            recovery_outcomes = await run_blocking(
                 self.worker.recover_pending_actions,
                 session.execution_id,
             )
@@ -195,7 +206,7 @@ class FundingRateStrategyApplication:
                 leaves_quantity=maker.leaves_quantity,
             )
             _operator_log("MAKER_SNAPSHOT", "PROCESSING")
-            startup_actions = await asyncio.to_thread(
+            startup_actions = await run_blocking(
                 self.worker.process_event,
                 _startup_event(maker),
             )
@@ -247,9 +258,141 @@ class FundingRateStrategyApplication:
             )
             if worker_task is not None:
                 _operator_log("WORKER", "STOPPED")
+            if self.plan is not None and session is None:
+                session = self.container.funding_repository.get_session(
+                    self.plan.execution_id
+                )
+            if session is not None:
+                await run_blocking(self._settle_maker, session, verified)
             _operator_log("APPLICATION", "STOPPED")
 
-    async def _ensure_session_after_synchronization(self) -> FundingSession:
+    def _reserve_entry(self) -> FundingSession:
+        assert self.plan is not None and self.prepared_maker is not None
+        baseline = self.session_baseline or _load_session_baseline(self.container, self.plan)
+        session = FundingSession(
+            execution_id=self.plan.execution_id,
+            symbol=self.plan.symbol,
+            policy_name="PERPETUAL_MAKER_SPOT_TAKER",
+            status=FundingSessionStatus.PLANNED,
+            target_quantity=self.prepared_maker.intent.quantity,
+            capital=self.plan.capital,
+            maker_client_order_id=self.plan.perpetual_client_order_id,
+            starting_spot_quantity=baseline.starting_spot_quantity,
+            delta_tolerance=baseline.delta_tolerance,
+        )
+        repo = self.container.funding_repository
+        if any(s.symbol == session.symbol for s in repo.list_active_sessions()):
+            raise FundingOrderPlanError("active session exists, resume it instead")
+        repo.save_session(session)
+        return session
+
+    def _verify_resume(self, session: FundingSession) -> FundingSession:
+        maker = self.container.order_repository.get(session.maker_client_order_id or "")
+        if maker is None or not _owns_maker(session, maker):
+            raise FundingOrderPlanError("funding session does not own this maker")
+        # Terminal orders are not included in reconcile_open. Never hedge a
+        # stale local terminal fill (e.g. after an external manual close).
+        if maker.is_terminal:
+            maker = self.container.execution_service.reconcile(maker.intent.client_order_id)
+        account = self.container.account_gateway
+        position = account.get_position_snapshot(maker.intent.instrument)
+        if position.quantity != -maker.cumulative_quantity and not maker.is_terminal:
+            # A fill may have landed between the order query and position read.
+            maker = self.container.execution_service.reconcile(maker.intent.client_order_id)
+            position = account.get_position_snapshot(maker.intent.instrument)
+        if position.quantity != -maker.cumulative_quantity:
+            raise RuntimeError("unresolved position: maker fills differ from perpetual position")
+        if session.status is FundingSessionStatus.PLANNED:
+            return self.container.funding_repository.update_session_status(
+                session.execution_id, _initial_session_status(maker)
+            )
+        return session
+
+    def _settle_maker(self, session: FundingSession, verified: bool) -> None:
+        """Stop increasing exposure; do not flatten an established pair."""
+        repo = self.container.funding_repository
+        maker_id = session.maker_client_order_id or ""
+        maker = self.container.order_repository.get(maker_id)
+        if maker is None and session.status is FundingSessionStatus.PLANNED:
+            # OrderExecutionService always commits SUBMIT_REQUESTED before POST.
+            repo.update_session_status(session.execution_id, FundingSessionStatus.FAILED)
+            return
+        if maker is None or not _owns_maker(session, maker):
+            raise RuntimeError("refusing shutdown of an unowned maker")
+        if maker.is_terminal and session.status in {
+            FundingSessionStatus.OPEN, FundingSessionStatus.CLOSING,
+        }:
+            return
+        try:
+            service = self.container.execution_service
+            pending = [
+                action for action in repo.list_pending_actions(session.execution_id)
+                if action.action_type == "CANCEL_MAKER" and action.client_order_id == maker_id
+            ]
+            if not maker.is_terminal and not pending:
+                action = FundingAction(
+                    action_id=f"shutdown-cancel:{session.execution_id}",
+                    execution_id=session.execution_id,
+                    action_type="CANCEL_MAKER",
+                    client_order_id=maker_id,
+                    source_event_id=f"shutdown:{maker_id}",
+                )
+                repo.save_action(action)
+                pending.append(action)
+            # Failed startup still permits a protective cancel. Confirm the
+            # original order on the exchange before acting on local state.
+            if (not verified and not maker.is_terminal) or maker.state in {
+                OrderState.SUBMITTING, OrderState.UNKNOWN, OrderState.PENDING_CANCEL,
+            }:
+                maker = service.reconcile(maker_id)
+            if maker.state in {OrderState.NEW, OrderState.PARTIALLY_FILLED}:
+                _operator_log("SHUTDOWN", "CANCEL_MAKER", client_order_id=maker_id)
+                try:
+                    maker = service.cancel(maker_id)
+                except Exception:
+                    # A last fill may win the cancel race.
+                    maker = service.reconcile(maker_id)
+            if not maker.is_terminal:
+                raise RuntimeError("maker cancellation unresolved")
+            for action in pending:
+                repo.update_action_status(action.action_id, FundingActionStatus.COMPLETED)
+            if not verified and self.session is not None:
+                # No new hedge until the original Spot/position discrepancy
+                # has been resolved on the correct account.
+                raise RuntimeError("unverified restart, protective cancel only")
+            if not verified and session.status is FundingSessionStatus.PLANNED:
+                repo.update_session_status(session.execution_id, _initial_session_status(maker))
+            if maker.cumulative_quantity:
+                # Re-read pending Spot orders before planning the final delta.
+                remaining = service.reconcile_open(session.execution_id)
+                if any(not order.is_terminal for order in remaining):
+                    raise RuntimeError("Spot execution still unresolved on shutdown")
+                self.worker.reconcile_fills(session.execution_id)
+            self.worker.process_event(_startup_event(maker))
+            current = repo.get_session(session.execution_id)
+            _operator_log(
+                "SHUTDOWN", "MAKER_TERMINAL", state=maker.state.value,
+                filled=maker.cumulative_quantity, session_status=current.status.value,
+            )
+            if current.status not in {
+                FundingSessionStatus.CLOSED, FundingSessionStatus.OPEN, FundingSessionStatus.FAILED,
+            }:
+                _operator_log("SHUTDOWN", "REVIEW_REQUIRED", execution_id=session.execution_id)
+        except Exception as exc:
+            _operator_log(
+                "SHUTDOWN", "REVIEW_REQUIRED", client_order_id=maker_id,
+                error_type=type(exc).__name__,
+            )
+            current = repo.get_session(session.execution_id)
+            if current.status not in {
+                FundingSessionStatus.PAUSED, FundingSessionStatus.CLOSED,
+                FundingSessionStatus.FAILED, FundingSessionStatus.OPEN,
+            }:
+                repo.update_session_status(session.execution_id, FundingSessionStatus.RECOVERING)
+
+    async def _ensure_session_after_synchronization(
+        self, sequence: int,
+    ) -> FundingSession:
         """Resume an existing session or submit one maker after WS sync."""
 
         if self.session is not None:
@@ -259,7 +402,7 @@ class FundingRateStrategyApplication:
                 execution_id=self.session.execution_id,
                 status=self.session.status.value,
             )
-            return self.session
+            return await run_blocking(self._verify_resume, self.session)
         if (
             self.plan is None
             or self.prepared_maker is None
@@ -274,6 +417,12 @@ class FundingRateStrategyApplication:
             self.plan.perpetual_client_order_id
         )
         if maker is None:
+            planned = self._reserve_entry()
+
+            def check_ready() -> None:
+                if self.runtime.synchronized_sequence != sequence:
+                    raise RuntimeError("WebSocket synchronization changed before submission")
+
             _operator_log(
                 "PERPETUAL_MAKER",
                 "SUBMIT_BEGIN",
@@ -282,9 +431,11 @@ class FundingRateStrategyApplication:
                 quantity=self.prepared_maker.intent.quantity,
                 price=self.prepared_maker.intent.price,
             )
-            maker = await asyncio.to_thread(
+            check_ready()
+            maker = await run_blocking(
                 self.order_executor.submit_perpetual_maker,
                 self.prepared_maker,
+                check_ready=check_ready,
             )
             _operator_log(
                 "PERPETUAL_MAKER",
@@ -292,6 +443,11 @@ class FundingRateStrategyApplication:
                 client_order_id=maker.intent.client_order_id,
                 exchange_order_id=maker.exchange_order_id,
                 state=maker.state.value,
+            )
+            if maker.state in {OrderState.UNKNOWN, OrderState.SUBMITTING}:
+                raise RuntimeError("maker submission unresolved, reconcile the original ID")
+            self.container.funding_repository.update_session_status(
+                planned.execution_id, _initial_session_status(maker)
             )
         else:
             _operator_log(
@@ -301,7 +457,7 @@ class FundingRateStrategyApplication:
                 state=maker.state.value,
             )
 
-        session = await asyncio.to_thread(
+        session = await run_blocking(
             _create_or_load_session,
             self.container,
             self.plan,
@@ -315,6 +471,18 @@ class FundingRateStrategyApplication:
             status=session.status.value,
         )
         return session
+
+
+def _owns_maker(session: FundingSession, maker: OrderRecord) -> bool:
+    intent = maker.intent
+    return (
+        intent.execution_id == session.execution_id
+        and intent.client_order_id == session.maker_client_order_id
+        and intent.instrument == InstrumentId("binance", "USD_M_PERPETUAL", session.symbol)
+        and intent.side is Side.SELL
+        and intent.post_only and not intent.reduce_only
+        and intent.quantity == session.target_quantity
+    )
 
 
 def build_funding_rate_strategy_application(
@@ -348,6 +516,17 @@ def build_funding_rate_strategy_application(
             session.maker_client_order_id or ""
         )
         if maker is None:
+            if session.status is FundingSessionStatus.PLANNED:
+                # The engine persists the submit intent before any exchange
+                # request. A plan alone is safe to retire, never to auto-send.
+                with container.order_repository.exclusive_strategy():
+                    if container.order_repository.get(session.maker_client_order_id or "") is None:
+                        container.funding_repository.update_session_status(
+                            session.execution_id, FundingSessionStatus.FAILED
+                        )
+                        raise FundingOrderPlanError(
+                            "interrupted before maker submission, rerun for a fresh plan"
+                        )
             raise FundingOrderPlanError(
                 "persisted funding session has no matching perpetual maker"
             )
@@ -411,12 +590,17 @@ def build_funding_rate_strategy_application(
         )
         _operator_log("SPOT_CAPACITY", "CHECK_PASSED")
         prepared_maker = order_executor.prepare_perpetual_maker(plan)
+    selected_id = plan.execution_id if plan is not None else session.execution_id
     committed_events: asyncio.Queue[OrderEvent] = asyncio.Queue()
     runtime = ApplicationRuntime(
         container,
         committed_event_queue=committed_events,
+        execution_id=selected_id,
     )
     dispatcher = FundingActionDispatcher(
+        execution_id=selected_id,
+        confirmed_symbol=expected_symbol,
+        order_event_repository=container.order_event_repository,
         session_repository=container.funding_repository,
         action_repository=container.funding_repository,
         order_repository=container.order_repository,
@@ -424,6 +608,8 @@ def build_funding_rate_strategy_application(
         execution_service=container.execution_service,
     )
     worker = FundingStrategyWorker(
+        execution_id=selected_id,
+        confirmed_symbol=expected_symbol,
         committed_event_queue=committed_events,
         session_repository=container.funding_repository,
         action_repository=container.funding_repository,
