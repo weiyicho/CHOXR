@@ -61,6 +61,13 @@ class BinanceMarketDataGateway:
             else self._usd_m_api.get_exchange_info()
         )
         native = parse_exchange_info(payload, instrument.symbol)
+        enabled = native.status == "TRADING"
+        if instrument.market.upper() in {"MARGIN", "CROSS_MARGIN"}:
+            enabled = enabled and any(
+                item.get("symbol") == instrument.symbol
+                and item.get("isMarginTradingAllowed") is True
+                for item in payload["symbols"]
+            )
         return SymbolRules(
             instrument=instrument,
             base_asset=native.base_asset,
@@ -74,5 +81,5 @@ class BinanceMarketDataGateway:
             market_max_quantity=native.market_max_quantity,
             min_notional=native.min_notional or 0,
             max_notional=native.max_notional,
-            trading_enabled=native.status == "TRADING",
+            trading_enabled=enabled,
         )

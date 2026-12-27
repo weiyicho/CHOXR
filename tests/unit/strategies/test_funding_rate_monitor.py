@@ -43,6 +43,7 @@ class FakeSpotApi:
                     "symbol": "ETHUSDT",
                     "status": "TRADING",
                     "quoteAsset": "USDT",
+                    "isMarginTradingAllowed": True,
                 },
                 {
                     "symbol": "BTCUSDC",
@@ -169,6 +170,32 @@ def candidate() -> FundingCandidate:
         spot_ask="100",
         perpetual_bid="100.25",
     )
+
+
+@pytest.mark.parametrize("margin_allowed", [False, None])
+def test_scan_requires_explicit_margin_permission(margin_allowed) -> None:
+    class SpotOnly(FakeSpotApi):
+        def get_exchange_info(self):
+            data = super().get_exchange_info()
+            symbol = data["symbols"][0]
+            if margin_allowed is None:
+                del symbol["isMarginTradingAllowed"]
+            else:
+                symbol["isMarginTradingAllowed"] = margin_allowed
+            return data
+
+    market = FakeMarketDataGateway()
+    monitor = FundingRateMonitor(
+        spot_api=SpotOnly(),
+        usd_m_api=FakeUsdMApi(),
+        market_data_gateway=market,
+        notifier=FakeNotifier(),
+        settings=settings(),
+        now=lambda: NOW,
+    )
+
+    assert not monitor.scan_once().candidates
+    assert market.calls == []
 
 
 def test_scan_once_filters_universe_and_enriches_executable_basis() -> None:

@@ -906,6 +906,8 @@ def _eligible_symbols(
             continue
         if str(item.get("quoteAsset", "")).upper() != "USDT":
             continue
+        if not perpetual_only and item.get("isMarginTradingAllowed") is not True:
+            continue
         if (
             perpetual_only
             and str(item.get("contractType", "")).upper() != "PERPETUAL"
