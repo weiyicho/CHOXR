@@ -6,6 +6,8 @@ from decimal import Decimal
 
 import pytest
 
+from adapters.binance.api import PortfolioMarginApi
+from adapters.binance.config import BinanceAccountMode, BinanceConfig
 from adapters.binance.gateways.market_data_gateway import BinanceMarketDataGateway
 from adapters.binance.gateways.account_gateway import (
     ClassicPortfolioMarginAccountGateway,
@@ -26,14 +28,18 @@ from adapters.binance.transport.errors import (
     ErrorContext,
     UnknownExecutionOutcome,
 )
+from adapters.binance.transport.rest_client import BinanceRestClient
+from adapters.persistence import InMemoryOrderRepository
 from engine.domain.instrument import InstrumentId
 from engine.domain.order import OrderIntent, OrderState, OrderType, Side, TimeInForce
-from engine.domain.order_event import OrderEventKind
+from engine.domain.order_event import OrderEvent, OrderEventKind
+from engine.execution import OrderExecutionService
 from engine.ports.trading_gateway import (
     OrderSubmissionRejected,
     UnknownSubmissionState,
 )
-from adapters.binance.config import BinanceAccountMode
+
+from .support import FakeResponse, FakeSession
 
 
 class FakeMarketApi:
@@ -411,6 +417,97 @@ def test_market_data_gateway_disables_non_trading_symbol():
     assert gateway.get_symbol_rules(instrument).trading_enabled is False
 
 
+@pytest.mark.parametrize("allowed", [True, False, None])
+def test_cross_margin_requires_explicit_permission_separate_from_spot(allowed):
+    class MarketApi(FakeMarketApi):
+        def get_exchange_info(self, symbol=None):
+            data = super().get_exchange_info(symbol)
+            if allowed is not None:
+                data["symbols"][0]["isMarginTradingAllowed"] = allowed
+            return data
+
+    native = MarketApi()
+    gateway = BinanceMarketDataGateway(native, native)
+    for market in ("MARGIN", "CROSS_MARGIN"):
+        rules = gateway.get_symbol_rules(InstrumentId("binance", market, "ETHUSDT"))
+        assert rules.trading_enabled is (allowed is True)
+    spot = gateway.get_symbol_rules(InstrumentId("binance", "SPOT", "ETHUSDT"))
+    assert spot.trading_enabled
+
+
+def test_margin_cancel_ack_uses_original_order_id_not_cancel_request_id():
+    class DistinctCancelId(FakeSplitTradingApi):
+        def cancel_margin_order(self, symbol, *, client_order_id):
+            response = super().cancel_margin_order(symbol, client_order_id=client_order_id)
+            response["origClientOrderId"] = client_order_id
+            response["clientOrderId"] = "cancel-request"
+            return response
+
+    gateway = ClassicPortfolioMarginMarginTradingGateway(DistinctCancelId())
+    service = OrderExecutionService(gateway, InMemoryOrderRepository())
+    intent = OrderIntent(
+        "trial", "margin-order", InstrumentId("binance", "MARGIN", "ETHUSDT"),
+        Side.BUY, "0.1", OrderType.LIMIT, "3200",
+    )
+    service.submit(intent)
+    cancelled = service.cancel(intent.client_order_id)
+
+    assert cancelled.intent == intent
+    assert cancelled.state is OrderState.CANCELED
+    assert cancelled.exchange_order_id == "77"
+
+
+@pytest.mark.parametrize(
+    "problem", ["truncated", "missing-fields", "other-client-id", 500, 502, 503, 504]
+)
+@pytest.mark.parametrize("market", ["MARGIN", "USD_M_PERPETUAL"])
+def test_ambiguous_write_queries_original_id_once_and_accepts_late_fill(problem, market):
+    class Truncated(FakeResponse):
+        def json(self):
+            raise ValueError("truncated JSON")
+
+    wrong_order = FakeSplitTradingApi._order_payload(
+        client_order_id="other-order", side="SELL", quantity="0.4", price="100",
+    )
+    responses = {
+        "truncated": Truncated(200, None),
+        "missing-fields": FakeResponse(200, {"status": "NEW"}),
+        "other-client-id": FakeResponse(200, wrong_order),
+    }
+    response = (
+        FakeResponse(problem, {"msg": "Gateway Timeout"})
+        if isinstance(problem, int)
+        else responses[problem]
+    )
+    http = FakeSession([
+        response,
+        FakeResponse(400, {"code": -2013, "msg": "Order does not exist"}),
+    ])
+    client = BinanceRestClient(
+        "https://offline.invalid", BinanceConfig("fake", "fake"), session=http
+    )
+    api = PortfolioMarginApi(client)
+    gateway = (
+        ClassicPortfolioMarginMarginTradingGateway(api)
+        if market == "MARGIN"
+        else ClassicPortfolioMarginUsdMTradingGateway(api)
+    )
+    service = OrderExecutionService(gateway, InMemoryOrderRepository())
+    intent = OrderIntent(
+        "trial", "original-order", InstrumentId("binance", market, "ETHUSDT"),
+        Side.SELL, "0.4", OrderType.LIMIT, "100",
+    )
+
+    assert service.submit(intent).state is OrderState.UNKNOWN
+    late_fill = service.handle_event(
+        OrderEvent(OrderEventKind.TRADE, intent.client_order_id, cumulative_quantity="0.1")
+    )
+    assert late_fill.state is OrderState.PARTIALLY_FILLED
+    assert late_fill.cumulative_quantity == Decimal("0.1")
+    assert [call["method"] for call in http.calls] == ["POST", "GET"]
+    assert http.calls[1]["params"]["origClientOrderId"] == intent.client_order_id
+
+
 def test_account_gateway_preflight_verifies_pm_2_then_reads_papi_account():
     papi = FakePortfolioApi()
     profile = FakeAccountProfileApi("PM_2")
@@ -766,7 +863,7 @@ def test_network_reconnects_with_bounded_backoff_and_filters_non_order_events():
             "wss://fstream.binance.com/pm/ws/listen-key",
             "wss://fstream.binance.com/pm/ws/listen-key",
         ]
-        assert sleep_calls[0] == 1
+        assert [delay for delay in sleep_calls if delay <= 30] == [1]
         assert max(stream._reconnect_backoff_seconds) == 30
         assert api.calls == ["start", "close"]
 
@@ -842,7 +939,11 @@ def test_lifecycle_publishing_does_not_need_a_consumer_to_reconnect():
         )
 
         async def sleep(delay):
-            return
+            # Advance only reconnect backoff, never the recurring lease timer.
+            if delay > 30:
+                await asyncio.Event().wait()
+            else:
+                await asyncio.sleep(0)
 
         stream = PortfolioMarginOrderEventStream(
             api,
@@ -898,6 +999,52 @@ def test_network_keeps_listen_key_alive_before_sixty_minutes(capsys):
     assert "[FUNDING][WS] listen key created (value hidden)" in output
     assert "[FUNDING][WS] listen key keepalive succeeded" in output
     assert "listen-key" not in output
+
+
+def test_reconnect_preserves_original_listen_key_renewal_deadline():
+    async def scenario():
+        api = FakeUserStreamApi()
+        reconnected = asyncio.Event()
+        first_timer = asyncio.get_running_loop().create_future()
+        blocked = asyncio.Event()
+
+        class DropBeforeRenewal(FakeWebSocket):
+            async def __anext__(self):
+                await first_timer
+                raise StopAsyncIteration
+
+        async def sleep(delay):
+            if delay == 1:  # reconnect backoff
+                return
+            if delay == 45 * 60 and not first_timer.done():
+                timer = asyncio.get_running_loop().create_future()
+                first_timer.set_result(timer)
+                await timer
+                return
+            await blocked.wait()
+
+        connector = FakeConnector([
+            FakeConnectContext(DropBeforeRenewal()),
+            FakeConnectContext(FakeWebSocket(), entered=reconnected),
+        ])
+        stream = PortfolioMarginOrderEventStream(
+            api, "wss://offline.invalid", connector=connector,
+            sleep=sleep, run_sync=run_sync_inline,
+        )
+        producer = asyncio.create_task(stream.run_network())
+        try:
+            await asyncio.wait_for(reconnected.wait(), timeout=1)
+            # Advance to minute 45 of the *original* key, not the new socket.
+            timer = first_timer.result()
+            assert not timer.cancelled()
+            timer.set_result(None)
+            await asyncio.wait_for(api.keepalive_called.wait(), timeout=1)
+        finally:
+            stream.request_stop()
+            await asyncio.wait_for(producer, timeout=1)
+        assert api.calls == ["start", "keepalive", "close"]
+
+    asyncio.run(scenario())
 
 
 def test_network_rotates_websocket_after_twelve_hours():
