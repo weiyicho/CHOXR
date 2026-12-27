@@ -14,7 +14,7 @@ from ..transport.errors import (
     BinanceRequestError,
     UnknownExecutionOutcome,
 )
-from ._trading_gateway_common import order_record, reconstructed_intent
+from ._trading_gateway_common import order_record, reconstructed_intent, submitted_order
 from .market_data_gateway import _market_family
 
 
@@ -43,8 +43,7 @@ class ClassicPortfolioMarginMarginTradingGateway:
             raise UnknownSubmissionState(intent.client_order_id) from exc
         except BinanceError as exc:
             raise OrderSubmissionRejected(intent.client_order_id, str(exc)) from exc
-        snapshot = parse_margin_order(payload)
-        return order_record(intent, snapshot)
+        return submitted_order(intent, payload, parse_margin_order)
 
     def get_order(
         self,
@@ -77,6 +76,9 @@ class ClassicPortfolioMarginMarginTradingGateway:
             )
         except UnknownExecutionOutcome as exc:
             raise UnknownSubmissionState(client_order_id) from exc
+        # The cancel request can have its own ID distinct from the order.
+        if payload.get("origClientOrderId"):
+            payload = {**payload, "clientOrderId": payload["origClientOrderId"]}
         snapshot = parse_margin_order(payload)
         return order_record(reconstructed_intent(instrument, snapshot), snapshot)
 

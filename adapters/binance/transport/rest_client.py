@@ -159,6 +159,8 @@ class BinanceRestClient:
                 retry_after_seconds=self.last_rate_limit.retry_after_seconds,
                 client_order_id=client_order_id,
             )
+            if side_effect and (response.status_code < 400 or response.status_code >= 500):
+                raise UnknownExecutionOutcome(context) from exc
             raise error_for_response(context, side_effect=side_effect) from exc
         return response, data
 

@@ -14,7 +14,7 @@ from ..transport.errors import (
     BinanceRequestError,
     UnknownExecutionOutcome,
 )
-from ._trading_gateway_common import order_record, reconstructed_intent
+from ._trading_gateway_common import order_record, reconstructed_intent, submitted_order
 from .market_data_gateway import _market_family
 
 
@@ -46,8 +46,7 @@ class ClassicPortfolioMarginUsdMTradingGateway:
             raise UnknownSubmissionState(intent.client_order_id) from exc
         except BinanceError as exc:
             raise OrderSubmissionRejected(intent.client_order_id, str(exc)) from exc
-        snapshot = parse_um_order(payload)
-        return order_record(intent, snapshot)
+        return submitted_order(intent, payload, parse_um_order)
 
     def get_order(
         self,

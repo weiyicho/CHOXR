@@ -55,13 +55,16 @@ class UnknownExecutionOutcome(BinanceError):
     """A side-effect request may have reached Binance's matching engine."""
 
 
-_UNKNOWN_503_MESSAGE = "unknown error, please check your request or try again later"
-
-
-def _is_unknown_503(context: ErrorContext) -> bool:
+def _definite_server_rejection(context: ErrorContext) -> bool:
     return (
         context.status_code == 503
-        and _UNKNOWN_503_MESSAGE in context.message.lower()
+        and (
+            context.code == -1008
+            or context.message.strip().lower().rstrip(".") in {
+                "service unavailable",
+                "internal error; unable to process your request. please try again",
+            }
+        )
     )
 
 
@@ -79,7 +82,7 @@ def error_for_response(context: ErrorContext, *, side_effect: bool) -> BinanceEr
     if context.status_code in {401, 403} or context.code in {-2014, -2015}:
         return BinanceAuthenticationError(context)
     if context.status_code is not None and context.status_code >= 500:
-        if side_effect and _is_unknown_503(context):
+        if side_effect and not _definite_server_rejection(context):
             return UnknownExecutionOutcome(context)
         return BinanceServerError(context)
     return BinanceRequestError(context)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal
+from typing import Any
 
 from engine.domain.instrument import InstrumentId
 from engine.domain.order import (
@@ -11,6 +13,8 @@ from engine.domain.order import (
     Side,
     TimeInForce,
 )
+
+from engine.ports.trading_gateway import UnknownSubmissionState
 
 from ..parsers.models import OrderSnapshot
 
@@ -28,10 +32,36 @@ _STATE = {
 }
 
 
+def submitted_order(
+    intent: OrderIntent,
+    payload: dict[str, Any],
+    parser: Callable[[dict[str, Any]], OrderSnapshot],
+) -> OrderRecord:
+    """Unusable success responses require an original-ID lookup, not a retry."""
+    try:
+        snapshot = parser(payload)
+        if (
+            snapshot.symbol != intent.instrument.symbol
+            or snapshot.client_order_id != intent.client_order_id
+            or snapshot.side != intent.side.value
+            or snapshot.order_type != intent.order_type.value
+            or snapshot.original_quantity != intent.quantity
+            or snapshot.status not in _STATE
+            or snapshot.status == "PENDING_NEW"
+            or (snapshot.status == "FILLED" and snapshot.executed_quantity != intent.quantity)
+        ):
+            raise ValueError("inconsistent submission response")
+        return order_record(intent, snapshot)
+    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError) as exc:
+        raise UnknownSubmissionState(intent.client_order_id) from exc
+
+
 def reconstructed_intent(
     instrument: InstrumentId,
     snapshot: OrderSnapshot,
 ) -> OrderIntent:
+    if snapshot.symbol != instrument.symbol:
+        raise ValueError("unexpected symbol in exchange order")
     order_type = (
         OrderType(snapshot.order_type)
         if snapshot.order_type in {"MARKET", "LIMIT"}
