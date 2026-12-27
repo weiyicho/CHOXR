@@ -103,6 +103,7 @@ class PortfolioMarginOrderEventStream:
         self._lifecycle_state: StreamLifecycleSignal | None = None
         self._successful_connection_count = 0
         self._listen_key: str | None = None
+        self._renewal: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
 
     @property
@@ -156,12 +157,22 @@ class PortfolioMarginOrderEventStream:
         self._successful_connection_count = 0
         reconnect_attempt = 0
         try:
-            if self._listen_key is None:
-                _operator_print("requesting Binance listen key")
-                await self._start_listen_key()
             while not self._stop_requested.is_set():
                 reconnect_reason = "connection_error"
                 try:
+                    if self._listen_key is None:
+                        _operator_print("requesting Binance listen key")
+                        await self._start_listen_key()
+                    # The lease belongs to the key, not the socket. Keep
+                    # renewing through rotations, disconnects and backoff.
+                    if self._renewal is None:
+                        self._renewal = asyncio.create_task(self._keepalive_loop())
+                    if self._renewal.done():
+                        if isinstance(self._renewal.exception(), ListenKeyExpired):
+                            await self._rebuild_listen_key()
+                            reconnect_attempt = 0
+                            continue
+                        self._renewal.result()
                     _operator_print("opening WebSocket connection")
                     reason = await self._run_connection()
                     if self._stop_requested.is_set():
@@ -186,14 +197,6 @@ class PortfolioMarginOrderEventStream:
                         continue
                     if reason == "disconnected":
                         reconnect_reason = "stream_disconnected"
-                except ListenKeyExpired:
-                    self._emit_lifecycle(
-                        StreamLifecycleKind.RECONNECTING,
-                        reason="listen_key_expired",
-                    )
-                    await self._rebuild_listen_key()
-                    reconnect_attempt = 0
-                    continue
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -216,6 +219,7 @@ class PortfolioMarginOrderEventStream:
                 )
                 await self._sleep(delay)
         finally:
+            await self._end_renewal()
             await self._close_listen_key_async()
             self._queue.put_nowait(_STOP)
             self._emit_lifecycle(StreamLifecycleKind.STOPPED)
@@ -241,7 +245,8 @@ class PortfolioMarginOrderEventStream:
                 )
             )
             receive_task = asyncio.create_task(self._receive_messages(websocket))
-            keepalive_task = asyncio.create_task(self._keepalive_loop())
+            keepalive_task = self._renewal
+            assert keepalive_task is not None
             rotation_task = asyncio.create_task(
                 self._sleep(self._max_connection_age_seconds)
             )
@@ -257,12 +262,15 @@ class PortfolioMarginOrderEventStream:
                 if keepalive_task in done:
                     exception = keepalive_task.exception()
                     if exception is not None:
+                        if isinstance(exception, ListenKeyExpired):
+                            return "listen_key_expired"
                         raise exception
                     return "disconnected"
                 if receive_task in done:
                     return receive_task.result()
                 return "rotate"
             finally:
+                tasks.remove(keepalive_task)
                 for task in tasks:
                     if not task.done():
                         task.cancel()
@@ -281,20 +289,32 @@ class PortfolioMarginOrderEventStream:
         return "disconnected"
 
     async def _keepalive_loop(self) -> None:
+        delay = self._keepalive_interval_seconds
         while not self._stop_requested.is_set():
-            await self._sleep(self._keepalive_interval_seconds)
+            await self._sleep(delay)
+            # A custom scheduler may complete synchronously. Yield to stop
+            # and receive tasks before attempting another renewal.
+            await asyncio.sleep(0)
             if self._stop_requested.is_set():
                 return
             try:
                 await self._run_sync(self.keepalive)
+                delay = self._keepalive_interval_seconds
                 _operator_print(
                     "listen key keepalive succeeded; "
                     f"next refresh in {self._keepalive_interval_seconds:g}s"
                 )
-            except BinanceRequestError as exc:
-                if exc.context.code == -1125:
+            except Exception as exc:
+                if isinstance(exc, BinanceRequestError) and exc.context.code == -1125:
                     raise ListenKeyExpired("Binance listen key expired") from exc
-                raise
+                delay = self._reconnect_backoff_seconds[-1]
+                _operator_print(f"listen key renewal failed, retry in {delay:g}s")
+
+    async def _end_renewal(self) -> None:
+        if self._renewal is not None:
+            self._renewal.cancel()
+            await asyncio.gather(self._renewal, return_exceptions=True)
+            self._renewal = None
 
     @staticmethod
     def _decode_message(raw_message: object) -> dict[str, object] | None:
@@ -316,6 +336,7 @@ class PortfolioMarginOrderEventStream:
         _operator_print("listen key created (value hidden)")
 
     async def _rebuild_listen_key(self) -> None:
+        await self._end_renewal()
         await self._close_listen_key_async()
         await self._start_listen_key()
         _operator_print("expired listen key replaced (value hidden)")
@@ -385,6 +406,9 @@ class PortfolioMarginOrderEventStream:
     @staticmethod
     def _to_domain(native: OrderEventSnapshot) -> OrderEvent:
         kind = _event_kind(native)
+        client_id = native.client_order_id
+        if kind is OrderEventKind.CANCELED and native.original_client_order_id:
+            client_id = native.original_client_order_id
         event_id = (
             f"{native.market}:{native.symbol}:{native.exchange_order_id}:"
             f"{native.client_order_id}:{native.trade_id}:{native.execution_type}:"
@@ -392,7 +416,7 @@ class PortfolioMarginOrderEventStream:
         )
         return OrderEvent(
             kind=kind,
-            client_order_id=native.client_order_id,
+            client_order_id=client_id,
             event_id=event_id,
             cumulative_quantity=native.cumulative_quantity,
             average_price=native.average_price,
