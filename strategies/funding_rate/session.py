@@ -255,6 +255,17 @@ class FundingActionRepository(Protocol):
 
     def save_action(self, action: FundingAction) -> bool: ...
 
+    def save_decision(
+        self,
+        session: FundingSession,
+        actions: tuple[FundingAction, ...],
+        *,
+        expected_actions: tuple[FundingAction, ...] | None,
+        next_status: FundingSessionStatus,
+    ) -> bool:
+        """Reserve a policy decision only if its inputs are still current."""
+        ...
+
     def get_action(self, action_id: str) -> FundingAction | None: ...
 
     def list_actions(self, execution_id: str) -> tuple[FundingAction, ...]: ...
@@ -279,7 +290,8 @@ class FundingActionRepository(Protocol):
         *,
         failure_reason: str,
         recovery_actions: tuple[FundingAction, ...],
+        unresolved: bool = False,
         updated_at: datetime | None = None,
     ) -> tuple[FundingAction, FundingSession, tuple[FundingAction, ...]]:
-        """Atomically fail one hedge action and persist its stop plan."""
+        """Pause and persist a stop plan, retaining ambiguous hedge IDs."""
         ...

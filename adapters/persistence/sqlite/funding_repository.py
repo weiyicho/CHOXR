@@ -30,6 +30,7 @@ class SqliteFundingRepository:
     """Store funding sessions and actions beside generic order tables."""
 
     def __init__(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
         with self._connect() as connection:
             self._ensure_schema(connection)
@@ -203,40 +204,89 @@ class SqliteFundingRepository:
         finally:
             connection.close()
 
+    def _insert_action(
+        self, connection: sqlite3.Connection, action: FundingAction
+    ) -> FundingAction:
+        row = connection.execute(
+            "SELECT * FROM funding_actions WHERE action_id = ?",
+            (action.action_id,),
+        ).fetchone()
+        if row is not None:
+            existing = self._action_from_row(row)
+            if self._action_payload(existing) != self._action_payload(action):
+                raise ValueError(
+                    "action ID is already bound to another funding action"
+                )
+            return existing
+
+        connection.execute(
+            """
+            INSERT INTO funding_actions (
+                action_id, execution_id, source_event_id, action_type,
+                client_order_id, requested_quantity, status,
+                failure_reason, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            self._action_values(action),
+        )
+        return action
+
     def save_action(self, action: FundingAction) -> bool:
-        connection = self._connect()
-        try:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return self._insert_action(connection, action) is action
+
+    def save_decision(
+        self,
+        session: FundingSession,
+        actions: tuple[FundingAction, ...],
+        *,
+        expected_actions: tuple[FundingAction, ...] | None,
+        next_status: FundingSessionStatus,
+    ) -> bool:
+        """Compare and reserve in one transaction, without locking during I/O.
+
+        Two workers can plan off the same fills via unrelated WS/REST events.
+        A reservation changes the action set even if both sessions are HEDGING.
+        Stop sequences must still run when racing another active decision.
+        """
+
+        with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT * FROM funding_actions WHERE action_id = ?",
-                (action.action_id,),
+                "SELECT * FROM funding_sessions WHERE execution_id = ?",
+                (session.execution_id,),
             ).fetchone()
-            if row is not None:
-                existing = self._action_from_row(row)
-                if self._action_payload(existing) != self._action_payload(action):
-                    raise ValueError(
-                        "action ID is already bound to another funding action"
-                    )
-                connection.rollback()
-                return False
-
-            connection.execute(
-                """
-                INSERT INTO funding_actions (
-                    action_id, execution_id, source_event_id, action_type,
-                    client_order_id, requested_quantity, status,
-                    failure_reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                self._action_values(action),
-            )
-            connection.commit()
+            if row is None:
+                raise KeyError(f"unknown funding session: {session.execution_id}")
+            current = self._session_from_row(row)
+            if expected_actions is None:
+                if next_status not in {
+                    FundingSessionStatus.PAUSED, FundingSessionStatus.RECOVERING
+                }:
+                    raise ValueError("only stop decisions can bypass reservations")
+                if current.status not in {
+                    FundingSessionStatus.ENTERING, FundingSessionStatus.HEDGING
+                }:
+                    return False
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM funding_actions WHERE execution_id = ?",
+                    (session.execution_id,),
+                ).fetchall()
+                if current != session or self._sorted_actions(rows) != expected_actions:
+                    return False
+            for action in actions:
+                if action.execution_id != session.execution_id:
+                    raise ValueError("decision belongs to another session")
+                self._insert_action(connection, action)
+            if next_status is not current.status:
+                connection.execute(
+                    """UPDATE funding_sessions SET status = ?, updated_at = ?
+                       WHERE execution_id = ?""",
+                    (next_status.value, _utc_now().isoformat(), session.execution_id),
+                )
             return True
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def get_action(self, action_id: str) -> FundingAction | None:
         normalized = self._required_id(action_id, "action_id")
@@ -340,6 +390,7 @@ class SqliteFundingRepository:
         *,
         failure_reason: str,
         recovery_actions: tuple[FundingAction, ...],
+        unresolved: bool = False,
         updated_at: datetime | None = None,
     ) -> tuple[FundingAction, FundingSession, tuple[FundingAction, ...]]:
         """Commit the failed hedge, paused session and stop outbox together."""
@@ -364,7 +415,10 @@ class SqliteFundingRepository:
                 action_type=existing_action.action_type,
                 client_order_id=existing_action.client_order_id,
                 requested_quantity=existing_action.requested_quantity,
-                status=FundingActionStatus.FAILED,
+                status=(
+                    FundingActionStatus.IN_PROGRESS
+                    if unresolved else FundingActionStatus.FAILED
+                ),
                 failure_reason=failure_reason,
                 created_at=existing_action.created_at,
                 updated_at=timestamp,
@@ -400,32 +454,7 @@ class SqliteFundingRepository:
                     raise ValueError(
                         "recovery action execution does not match failed hedge"
                     )
-                row = connection.execute(
-                    "SELECT * FROM funding_actions WHERE action_id = ?",
-                    (candidate.action_id,),
-                ).fetchone()
-                if row is not None:
-                    existing = self._action_from_row(row)
-                    if (
-                        self._action_payload(existing)
-                        != self._action_payload(candidate)
-                    ):
-                        raise ValueError(
-                            "action ID is already bound to another funding action"
-                        )
-                    persisted_recovery.append(existing)
-                    continue
-                connection.execute(
-                    """
-                    INSERT INTO funding_actions (
-                        action_id, execution_id, source_event_id, action_type,
-                        client_order_id, requested_quantity, status,
-                        failure_reason, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    self._action_values(candidate),
-                )
-                persisted_recovery.append(candidate)
+                persisted_recovery.append(self._insert_action(connection, candidate))
 
             connection.execute(
                 """
