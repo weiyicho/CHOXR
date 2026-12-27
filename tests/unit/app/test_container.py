@@ -66,3 +66,23 @@ def test_all_binance_rest_clients_share_clock_recovery_callback(
         "https://papi.binance.com",
     ]
     assert len({id(callback) for _, callback in configured}) == 1
+
+
+def test_live_database_rejects_a_different_key_and_competing_owner(tmp_path) -> None:
+    path = tmp_path / "empty" / "engine.sqlite3"
+    settings = Settings("first-test-key", "fake-secret", live_trading_enabled=True)
+    owner = build_binance_container(settings, database_path=path)
+    other = build_binance_container(settings, database_path=path)
+
+    with owner.order_repository.exclusive_strategy():
+        with pytest.raises(RuntimeError, match="already owns"):
+            with other.order_repository.exclusive_strategy():
+                pytest.fail("competing owner acquired the lease")
+    with other.order_repository.exclusive_strategy():
+        assert other.order_repository.list_open() == ()
+
+    with pytest.raises(RuntimeError, match="another API key"):
+        build_binance_container(
+            Settings("different-key", "fake-secret", live_trading_enabled=True),
+            database_path=path,
+        )

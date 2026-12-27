@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from adapters.binance.api import (
@@ -129,7 +130,13 @@ def build_binance_container(
         config.portfolio_margin_stream_url,
     )
 
+    Path(database_path).parent.mkdir(parents=True, exist_ok=True)
     order_repository = SqliteOrderRepository(database_path)
+    if settings.live_trading_enabled:
+        fingerprint = sha256(
+            f"{account_mode.value}:{settings.binance_api_key}".encode()
+        ).hexdigest()
+        order_repository.bind_account(fingerprint)
     event_repository = SqliteOrderEventRepository(database_path)
     atomic_persistence = SqliteAtomicOrderPersistence(database_path)
     funding_repository = SqliteFundingRepository(database_path)
