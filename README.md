@@ -161,6 +161,14 @@ requires a flat symbol and no existing perpetual order. It reports both the
 current Binance leverage and `CHOXR_FUNDING_LEVERAGE`, but never changes account
 configuration.
 
+Funding entry sizes both legs to a common base-quantity step. The current
+Spot ask depth plus a 1% Spot buffer and the maker's initial margin must fit
+the configured capital. Preview can reduce quantity from the scanner plan.
+Before submission the executor checks the paired budget and plan expiry
+again. This is an entry estimate, not a guaranteed ceiling on later fills.
+Both scanning and order preparation require explicit Margin eligibility in
+exchange info. It does not establish account-specific Cross buy permission.
+
 A real mutation requires all three explicit gates: `--submit`, a matching
 `--confirm-symbol`, and `CHOXR_LIVE_TRADING=true`. Perpetual orders are
 post-only SELL limits routed as Binance `GTX`. Immediately before a perpetual
@@ -203,12 +211,29 @@ CHOXR_LIVE_TRADING=true python3 -m strategies.funding_rate.main \
 
 When no active session exists, the strategy scans first, prepares the selected
 Perp maker, connects the WebSocket, completes REST reconciliation, and only then
-submits the maker. Every actual or partial Perp fill drives an idempotent Spot
+persists a PLANNED session before submitting the maker. Each confirmed
+Perp fill drives an idempotent Spot
 MARKET hedge for the uncovered base-asset quantity. When an active session
 already exists, the same command resumes it without scanning or submitting a
 duplicate maker. Replayed events and unknown submissions reuse durable action
 and client-order IDs. A local hedge-preparation failure cancels and reconciles
-the remaining maker before pausing the session.
+the remaining maker where possible and pauses the session. A missing or
+ambiguous submission response is not a rejection. Recovery queries the same
+order ID without submitting a replacement.
+
+Only one strategy process may own the same local SQLite database at a time
+(POSIX file lock). The first live-enabled container binds the database to a
+fingerprint of the API key and account mode. This cannot identify which key
+created older, unbound data. Verify the original account before upgrading or
+rotating credentials. Do not bypass a mismatch by discarding order history.
+Order processing and recovery are scoped to the selected execution and symbol.
+
+Use Ctrl+C for graceful shutdown and wait for the shutdown logs. The strategy
+tries to cancel its remaining entry maker and checks fills during cancellation.
+This does not close an established position. A hard kill, power loss, or
+network outage can leave live orders. On `REVIEW_REQUIRED`, verify open
+orders, positions, confirmed fills and any outstanding hedge gap directly
+before resuming. A paused or recovering session does not imply neutrality.
 
 The same `orders.sqlite3` contains generic `orders` / `order_events` plus
 strategy-specific `funding_sessions` / `funding_actions`. Fill-level commission
@@ -218,8 +243,10 @@ missing Spot trade fees through Binance's read-only fill history before making
 another hedge decision. An active SQLite session takes precedence over an
 expired JSON plan; pass `--execution-id` only when more than one active session
 matches the confirmed symbol. If Binance fill history is briefly
-eventually-consistent, the active worker retries it every five seconds and
-remains `HEDGING` until fee-complete fills are available. Runtime JSON and
+eventually-consistent, the active worker retries it every five seconds. After
+three incomplete checks the worker pauses entry and requests maker cancellation.
+Unconfirmed protective cancels are retained for recovery and may be retried
+up to three additional times per running worker. Runtime JSON and
 SQLite files remain ignored by Git.
 
 The live process prints every operator-relevant step immediately to stdout.
