@@ -40,8 +40,8 @@ class AtomicOrderPersistence(Protocol):
     """Optional capability for atomically persisting an event and snapshot.
 
     ``commit`` returns ``True`` when both records were written.  It returns
-    ``False`` only when the exact same non-null ``event_id`` was already
-    committed; in that case the supplied order snapshot must not be written.
+    ``False`` for a previously committed event, a lost submission reservation,
+    or a stale snapshot. The latter may still journal a late delivery.
     Reusing an ``event_id`` for different event data is an error.
 
     Execution services can detect this capability with ``isinstance`` or

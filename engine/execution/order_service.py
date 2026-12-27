@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from threading import Lock, RLock
 
-from engine.domain.order import OrderIntent, OrderRecord
+from engine.domain.order import OrderIntent, OrderRecord, OrderState
 from engine.domain.order_event import OrderEvent, OrderEventKind
 from engine.domain.order_state_machine import OrderStateMachine
 from engine.ports.repositories import (
@@ -51,11 +52,15 @@ class OrderExecutionService:
         self._order_locks: dict[str, RLock] = {}
         self._order_locks_guard = Lock()
 
-    def submit(self, intent: OrderIntent) -> OrderRecord:
+    def submit(
+        self, intent: OrderIntent, *, before_send: Callable[[], None] | None = None
+    ) -> OrderRecord:
         with self._lock_for(intent.client_order_id):
-            return self._submit(intent)
+            return self._submit(intent, before_send)
 
-    def _submit(self, intent: OrderIntent) -> OrderRecord:
+    def _submit(
+        self, intent: OrderIntent, before_send: Callable[[], None] | None
+    ) -> OrderRecord:
         existing = self._repository.get(intent.client_order_id)
         if existing is not None:
             if existing.intent != intent:
@@ -65,13 +70,32 @@ class OrderExecutionService:
             return existing
 
         local = OrderRecord(intent=intent)
-        local = self._apply_and_persist(
-            local,
-            OrderEvent(
-                kind=OrderEventKind.SUBMIT_REQUESTED,
-                client_order_id=intent.client_order_id,
-            ),
+        request = OrderEvent(
+            kind=OrderEventKind.SUBMIT_REQUESTED,
+            client_order_id=intent.client_order_id,
         )
+        self._state_machine.apply(local, request)
+        if self._atomic_persistence is not None:
+            if not self._atomic_persistence.commit(local, request):
+                return self._require_order(intent.client_order_id)
+        else:
+            self._persist(local, request)
+
+        if before_send is not None:
+            try:
+                before_send()
+            except Exception:
+                # No network request was made. Do not leave a phantom
+                # SUBMITTING order after a failed last-moment guard.
+                self._apply_and_persist(
+                    local,
+                    OrderEvent(
+                        kind=OrderEventKind.REJECTED,
+                        client_order_id=intent.client_order_id,
+                        reason="local pre-send check failed",
+                    ),
+                )
+                raise
 
         try:
             authoritative = self._gateway.submit_order(intent)
@@ -117,6 +141,8 @@ class OrderExecutionService:
                 client_order_id=client_order_id,
             ),
         )
+        if local.state is not OrderState.PENDING_CANCEL:
+            return local
 
         try:
             authoritative = self._gateway.cancel_order(
@@ -190,7 +216,11 @@ class OrderExecutionService:
             client_order_id,
         )
         if authoritative is None:
-            return local
+            if local.state is OrderState.UNKNOWN:
+                return local
+            raise RuntimeError(
+                f"unresolved order: exchange could not confirm {client_order_id}"
+            )
         return self._accept_authoritative(local, authoritative)
 
     def reconcile_open(self, execution_id: str | None = None) -> tuple[OrderRecord, ...]:
@@ -225,6 +255,11 @@ class OrderExecutionService:
     ) -> OrderRecord:
         if authoritative.intent.client_order_id != local.intent.client_order_id:
             raise ValueError("gateway returned a different client order ID")
+        if (
+            local.exchange_order_id and authoritative.exchange_order_id
+            and local.exchange_order_id != authoritative.exchange_order_id
+        ):
+            raise ClientOrderIdConflict("gateway returned a different exchange order ID")
         if (
             authoritative.intent.instrument != local.intent.instrument
             or authoritative.intent.side is not local.intent.side

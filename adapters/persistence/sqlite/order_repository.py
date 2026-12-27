@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -133,7 +134,8 @@ def _order_values(order: OrderRecord) -> tuple[object, ...]:
     )
 
 
-def _upsert_order(connection: sqlite3.Connection, order: OrderRecord) -> None:
+def _upsert_order(connection: sqlite3.Connection, order: OrderRecord) -> bool:
+    """Compare under the writer lock, not against a pre-REST snapshot."""
     existing_row = connection.execute(
         "SELECT * FROM orders WHERE client_order_id = ?",
         (order.intent.client_order_id,),
@@ -142,6 +144,21 @@ def _upsert_order(connection: sqlite3.Connection, order: OrderRecord) -> None:
         existing = SqliteOrderRepository._record(existing_row)
         if existing.intent != order.intent:
             raise ValueError("client order ID is already bound to another intent")
+        if existing.exchange_order_id and order.exchange_order_id:
+            if existing.exchange_order_id != order.exchange_order_id:
+                raise ValueError("exchange order ID changed for the same intent")
+        if (
+            order.cumulative_quantity < existing.cumulative_quantity
+            or (existing.is_terminal and order.state is not existing.state)
+            or (existing.exchange_order_id and not order.exchange_order_id)
+        ):
+            return False
+        if (
+            existing.cumulative_quantity == order.cumulative_quantity
+            and existing.average_price is not None
+            and not order.average_price
+        ):
+            order.average_price = existing.average_price
 
     connection.execute(
         """
@@ -158,6 +175,7 @@ def _upsert_order(connection: sqlite3.Connection, order: OrderRecord) -> None:
         """,
         _order_values(order),
     )
+    return True
 
 
 def _event_values(event: OrderEvent) -> tuple[object, ...]:
@@ -256,6 +274,38 @@ class SqliteOrderRepository(_SqliteStore):
         with self._connect() as connection:
             _ensure_orders_schema(connection)
 
+    def bind_account(self, fingerprint: str) -> None:
+        """Refuse accidental reuse of a live database under another API key."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS order_account ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), fingerprint TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO order_account VALUES (1, ?)", (fingerprint,)
+            )
+            row = connection.execute(
+                "SELECT fingerprint FROM order_account WHERE id = 1"
+            ).fetchone()
+            if row["fingerprint"] != fingerprint:
+                raise RuntimeError(
+                    "order database belongs to another API key or account mode"
+                )
+
+    @contextmanager
+    def exclusive_strategy(self):
+        """Hold a local process lease, released by the OS even after a crash."""
+        import fcntl
+
+        path = Path(self.path).resolve()
+        with path.with_name(path.name + ".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("a strategy already owns this database") from exc
+            yield
+
     def get(self, client_order_id: str) -> OrderRecord | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -266,6 +316,7 @@ class SqliteOrderRepository(_SqliteStore):
 
     def save(self, order: OrderRecord) -> None:
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             _upsert_order(connection, order)
 
     def list_open(self, execution_id: str | None = None) -> tuple[OrderRecord, ...]:
@@ -369,6 +420,17 @@ class SqliteAtomicOrderPersistence(_SqliteStore):
             # Serialize writers so duplicate detection and both writes are one
             # all-or-nothing decision, including across multiple processes.
             connection.execute("BEGIN IMMEDIATE")
+            if event.kind is OrderEventKind.SUBMIT_REQUESTED:
+                # Only the first durable reservation may call POST.
+                prior = connection.execute(
+                    "SELECT * FROM orders WHERE client_order_id = ?",
+                    (event.client_order_id,),
+                ).fetchone()
+                if prior is not None:
+                    if SqliteOrderRepository._record(prior).intent != order.intent:
+                        raise ValueError("client order ID is already bound to another intent")
+                    connection.rollback()
+                    return False
             if event.event_id is not None:
                 existing_row = connection.execute(
                     "SELECT * FROM order_events WHERE event_id = ? LIMIT 1",
@@ -384,9 +446,9 @@ class SqliteAtomicOrderPersistence(_SqliteStore):
             # Insert first deliberately: tests exercise that a subsequent
             # snapshot validation failure rolls this journal write back.
             _append_event(connection, event)
-            _upsert_order(connection, order)
+            applied = _upsert_order(connection, order)
             connection.commit()
-            return True
+            return applied
         except Exception:
             connection.rollback()
             raise
